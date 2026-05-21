@@ -14,15 +14,45 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-import faiss
 import numpy as np
 import requests
 from tqdm import tqdm
+
+try:
+    from .icd_hierarchy import (
+        ICDHierarchy,
+        apply_hierarchy_boost,
+        best_hierarchical_relevance,
+        normalize_icd_code,
+    )
+except ImportError:
+    from icd_hierarchy import (
+        ICDHierarchy,
+        apply_hierarchy_boost,
+        best_hierarchical_relevance,
+        normalize_icd_code,
+    )
 
 # Reduce native thread/process side effects on CPU runs.
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
+faiss = None
+
+
+def require_faiss():
+    global faiss
+    if faiss is not None:
+        return faiss
+    try:
+        import faiss as _faiss
+    except ImportError as exc:
+        raise RuntimeError(
+            "faiss is required for indexing/search. Install dependencies with "
+            "`pip install -r requirements.txt` or `pip install faiss-cpu`."
+        ) from exc
+    faiss = _faiss
+    return faiss
 
 
 @dataclass
@@ -104,6 +134,10 @@ def normalize_icd_list(value: object) -> list[str]:
     return [item_text] if item_text else []
 
 
+def normalize_icd_targets(value: object) -> list[str]:
+    return [code for code in (normalize_icd_code(v) for v in normalize_icd_list(value)) if code]
+
+
 def normalize_rows(vectors: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(vectors, axis=1, keepdims=True)
     return vectors / np.maximum(norms, 1e-12)
@@ -149,6 +183,7 @@ def load_chunks(
                 "protocol_id": as_clean_text(rec.get("protocol_id")),
                 "source_file": as_clean_text(rec.get("source_file")),
                 "icd_codes": icd_codes,
+                "text": text,
             }
             # Preserve optional fields from advanced preprocessing
             if "section" in rec:
@@ -589,12 +624,18 @@ def rank_icd_codes(
             if total_weight <= 0:
                 total_weight = len(icd_codes)
             for code in icd_codes:
+                norm_code = normalize_icd_code(code)
+                if not norm_code:
+                    continue
                 w = float(icd_weights.get(code, 0.5))
-                code_scores[code] = code_scores.get(code, 0.0) + contribution * w / total_weight
+                code_scores[norm_code] = code_scores.get(norm_code, 0.0) + contribution * w / total_weight
         else:
             weight = contribution / len(icd_codes)
             for code in icd_codes:
-                code_scores[code] = code_scores.get(code, 0.0) + weight
+                norm_code = normalize_icd_code(code)
+                if not norm_code:
+                    continue
+                code_scores[norm_code] = code_scores.get(norm_code, 0.0) + weight
     ranked = sorted(code_scores.items(), key=lambda x: (-x[1], x[0]))
     predictions = [code for code, _ in ranked[:predict_k]]
     return predictions, code_scores
@@ -629,14 +670,50 @@ def rank_icd_codes_protocol_first(
         chunk_text = item.get("text", "")
 
         for code in icd_codes:
-            if re.search(rf"(?<!\w){re.escape(code)}(?!\w)", chunk_text):
-                code_scores[code] += s  # mentioned in text = full score
+            norm_code = normalize_icd_code(code)
+            if not norm_code:
+                continue
+            compact_code = norm_code.replace(".", "")
+            mentions_code = (
+                re.search(rf"(?<!\w){re.escape(norm_code)}(?!\w)", chunk_text)
+                or re.search(rf"(?<!\w){re.escape(compact_code)}(?!\w)", chunk_text)
+            )
+            if mentions_code:
+                code_scores[norm_code] += s  # mentioned in text = full score
             else:
-                code_scores[code] += s * 0.05  # listed but not mentioned = weak
+                code_scores[norm_code] += s * 0.05  # listed but not mentioned = weak
 
     ranked = sorted(code_scores.items(), key=lambda x: (-x[1], x[0]))
     predictions = [code for code, _ in ranked[:predict_k]]
     return predictions, dict(ranked[:predict_k])
+
+
+def maybe_apply_hierarchy_boost(
+    code_scores: dict[str, float],
+    hierarchy: ICDHierarchy | None,
+    hierarchy_mode: str,
+    parent_weight: float,
+    chapter_weight: float,
+) -> dict[str, float]:
+    if hierarchy is None or hierarchy_mode != "boost" or not code_scores:
+        return code_scores
+    return apply_hierarchy_boost(
+        code_scores=code_scores,
+        hierarchy=hierarchy,
+        parent_weight=parent_weight,
+        chapter_weight=chapter_weight,
+    )
+
+
+def predictions_from_scores(code_scores: dict[str, float], predict_k: int) -> list[str]:
+    ranked = sorted(code_scores.items(), key=lambda x: (-x[1], x[0]))
+    return [code for code, _ in ranked[:predict_k]]
+
+
+def relevant_codes_for_case(gt: str, valid_icd_codes: set[str], dataset_format: str) -> list[str]:
+    if dataset_format == "mimic4_multilabel":
+        return sorted(valid_icd_codes)
+    return [gt] if gt else []
 
 
 def compute_mrr(results: list[dict]) -> float:
@@ -644,13 +721,13 @@ def compute_mrr(results: list[dict]) -> float:
     rr_sum = 0.0
     counted = 0
     for r in results:
-        gt = r.get("gt", "")
+        relevant = set(r.get("relevant_icd_codes") or normalize_icd_targets(r.get("gt", "")))
         preds = r.get("predictions", [])
-        if not gt or r.get("query_was_empty"):
+        if not relevant or r.get("query_was_empty"):
             continue
         counted += 1
-        if gt in preds:
-            rank = preds.index(gt) + 1  # 1-based
+        rank = next((i + 1 for i, pred in enumerate(preds) if pred in relevant), None)
+        if rank is not None:
             rr_sum += 1.0 / rank
     return rr_sum / counted if counted > 0 else 0.0
 
@@ -662,19 +739,58 @@ def compute_ndcg_at_k(results: list[dict], k: int = 5) -> float:
     ndcg_sum = 0.0
     counted = 0
     for r in results:
-        gt = r.get("gt", "")
+        relevant = set(r.get("relevant_icd_codes") or normalize_icd_targets(r.get("gt", "")))
         preds = r.get("predictions", [])[:k]
-        if not gt or r.get("query_was_empty"):
+        if not relevant or r.get("query_was_empty"):
             continue
         counted += 1
-        if gt in preds:
-            rank = preds.index(gt) + 1  # 1-based
+        rank = next((i + 1 for i, pred in enumerate(preds) if pred in relevant), None)
+        if rank is not None:
             dcg = 1.0 / math.log2(rank + 1)
         else:
             dcg = 0.0
         idcg = 1.0 / math.log2(2)  # ideal: gt at rank 1
         ndcg_sum += dcg / idcg
     return ndcg_sum / counted if counted > 0 else 0.0
+
+
+def compute_hierarchical_mrr(results: list[dict]) -> float:
+    rr_sum = 0.0
+    counted = 0
+    for r in results:
+        if r.get("query_was_empty"):
+            continue
+        counted += 1
+        for i, rel in enumerate(r.get("hierarchical_relevance_by_rank", []), start=1):
+            if float(rel) > 0:
+                rr_sum += float(rel) / i
+                break
+    return rr_sum / counted if counted else 0.0
+
+
+def summarize_hierarchy(results: list[dict]) -> dict:
+    scored = [r for r in results if not r.get("query_was_empty")]
+    if not scored:
+        return {
+            "hierarchical_accuracy_at_1_percent": 0.0,
+            "hierarchical_mrr": 0.0,
+            "avg_icd_distance_at_1": None,
+            "near_miss_same_parent_percent": 0.0,
+            "near_miss_same_chapter_percent": 0.0,
+        }
+
+    rel_hits = sum(1 for r in scored if float(r.get("hierarchical_relevance_at_1", 0.0)) > 0)
+    distances = [r.get("icd_distance_at_1") for r in scored if r.get("icd_distance_at_1") is not None]
+    same_parent = sum(1 for r in scored if r.get("hierarchical_relation_at_1") == "parent")
+    same_chapter = sum(1 for r in scored if r.get("hierarchical_relation_at_1") == "chapter")
+
+    return {
+        "hierarchical_accuracy_at_1_percent": round(100.0 * rel_hits / len(scored), 2),
+        "hierarchical_mrr": round(compute_hierarchical_mrr(scored), 4),
+        "avg_icd_distance_at_1": round(statistics.mean(distances), 4) if distances else None,
+        "near_miss_same_parent_percent": round(100.0 * same_parent / len(scored), 2),
+        "near_miss_same_chapter_percent": round(100.0 * same_chapter / len(scored), 2),
+    }
 
 
 def rerank_results(
@@ -809,6 +925,7 @@ def build_or_load_index(
     chunk_metadata: list[dict],
     rebuild: bool,
 ) -> tuple[faiss.Index, list[dict]]:
+    faiss_lib = require_faiss()
     index_path = model_dir / "index.faiss"
     meta_path = model_dir / "index_meta.jsonl"
     manifest_path = model_dir / "index_manifest.json"
@@ -826,9 +943,12 @@ def build_or_load_index(
         if not manifest_ok:
             print("Corpus changed since last index build, rebuilding...")
         else:
-            index = faiss.read_index(str(index_path))
+            index = faiss_lib.read_index(str(index_path))
             metadata = load_metadata(meta_path)
             if index.ntotal == len(metadata):
+                for i, item in enumerate(metadata):
+                    if "text" not in item and i < len(chunk_texts):
+                        item["text"] = chunk_texts[i]
                 print("Using cached index")
                 return index, metadata
             print("Cached index/metadata mismatch, rebuilding...")
@@ -839,11 +959,11 @@ def build_or_load_index(
     embeddings = np.asarray(embeddings, dtype=np.float32)
 
     dim = embeddings.shape[1]
-    index = faiss.IndexFlatIP(dim)
+    index = faiss_lib.IndexFlatIP(dim)
     index.add(embeddings)
 
     model_dir.mkdir(parents=True, exist_ok=True)
-    faiss.write_index(index, str(index_path))
+    faiss_lib.write_index(index, str(index_path))
     write_jsonl(meta_path, chunk_metadata)
     with manifest_path.open("w") as f:
         json.dump({"corpus_fingerprint": corpus_fp, "num_chunks": len(chunk_texts)}, f)
@@ -862,6 +982,11 @@ def evaluate_model(
     chunk_texts: list[str] | None = None,
     store_chunks_for_rerank: bool = False,
     cross_encoder=None,
+    hierarchy: ICDHierarchy | None = None,
+    hierarchy_mode: str = "none",
+    hierarchy_parent_weight: float = 0.35,
+    hierarchy_chapter_weight: float = 0.10,
+    dataset_format: str = "local_single",
 ) -> tuple[list[dict], dict, list[dict]]:
     results: list[dict] = []
     errors: list[dict] = []
@@ -872,9 +997,17 @@ def evaluate_model(
                 case = json.load(handle)
 
             query = as_clean_text(case.get("query"))
-            gt = as_clean_text(case.get("gt"))
+            gt = normalize_icd_code(case.get("gt"))
             protocol_id = as_clean_text(case.get("protocol_id"))
-            valid_icd_codes = set(normalize_icd_list(case.get("icd_codes")))
+            case_dataset_format = as_clean_text(case.get("dataset_format")) or dataset_format
+            valid_icd_codes = set(normalize_icd_targets(case.get("icd_codes")))
+            if gt:
+                valid_icd_codes.add(gt)
+            relevant_icd_codes = relevant_codes_for_case(
+                gt=gt,
+                valid_icd_codes=valid_icd_codes,
+                dataset_format=case_dataset_format,
+            )
 
             retrieved_chunks: list[dict] = []
             if not query:
@@ -921,6 +1054,15 @@ def evaluate_model(
                         metadata=metadata,
                         predict_k=predict_k,
                     )
+                    code_scores = maybe_apply_hierarchy_boost(
+                        code_scores=code_scores,
+                        hierarchy=hierarchy,
+                        hierarchy_mode=hierarchy_mode,
+                        parent_weight=hierarchy_parent_weight,
+                        chapter_weight=hierarchy_chapter_weight,
+                    )
+                    if hierarchy is not None and hierarchy_mode == "boost":
+                        predictions = predictions_from_scores(code_scores, predict_k)
                     if store_chunks_for_rerank and chunk_texts is not None:
                         retrieved_chunks = []
                         for raw_idx in indices[0]:
@@ -937,16 +1079,45 @@ def evaluate_model(
                 query_was_empty = False
 
             top_prediction = predictions[0] if predictions else ""
-            strict_acc1 = 1 if top_prediction == gt and top_prediction else 0
+            if case_dataset_format == "mimic4_multilabel":
+                strict_acc1 = 1 if top_prediction and top_prediction in valid_icd_codes else 0
+            else:
+                strict_acc1 = 1 if top_prediction == gt and top_prediction else 0
             acc1 = 1 if top_prediction and top_prediction in valid_icd_codes else 0
             rec_k = 1 if any(c in valid_icd_codes for c in predictions[:recall_k]) else 0
             top_scores = sorted(code_scores.items(), key=lambda x: (-x[1], x[0]))[:predict_k]
+            hierarchy_rel = 0.0
+            hierarchy_relation = ""
+            hierarchy_distance = None
+            hierarchy_by_rank: list[float] = []
+            if hierarchy is not None and hierarchy_mode in {"boost", "metrics"}:
+                hierarchy_rel, hierarchy_relation, hierarchy_distance = best_hierarchical_relevance(
+                    prediction=top_prediction,
+                    targets=relevant_icd_codes,
+                    hierarchy=hierarchy,
+                    parent_weight=hierarchy_parent_weight,
+                    chapter_weight=hierarchy_chapter_weight,
+                )
+                hierarchy_by_rank = [
+                    best_hierarchical_relevance(
+                        prediction=pred,
+                        targets=relevant_icd_codes,
+                        hierarchy=hierarchy,
+                        parent_weight=hierarchy_parent_weight,
+                        chapter_weight=hierarchy_chapter_weight,
+                    )[0]
+                    for pred in predictions
+                ]
 
             row: dict = {
                 "file": file_path.name,
+                "case_id": as_clean_text(case.get("case_id")),
+                "source_dataset": as_clean_text(case.get("source_dataset")),
+                "dataset_format": case_dataset_format,
                 "protocol_id": protocol_id,
                 "gt": gt,
                 "valid_icd_codes": sorted(valid_icd_codes),
+                "relevant_icd_codes": relevant_icd_codes,
                 "predictions": predictions,
                 "top_prediction": top_prediction,
                 "top_code_scores": [
@@ -958,6 +1129,13 @@ def evaluate_model(
                 "latency_s": round(latency_s, 6),
                 "query_was_empty": query_was_empty,
             }
+            if hierarchy is not None and hierarchy_mode in {"boost", "metrics"}:
+                row.update({
+                    "hierarchical_relevance_at_1": round(hierarchy_rel, 6),
+                    "hierarchical_relation_at_1": hierarchy_relation,
+                    "icd_distance_at_1": hierarchy_distance,
+                    "hierarchical_relevance_by_rank": hierarchy_by_rank,
+                })
             if store_chunks_for_rerank:
                 row["_query"] = query
                 row["_retrieved_chunks"] = retrieved_chunks if not query_was_empty else []
@@ -996,7 +1174,13 @@ def evaluate_model(
         "retrieve_k": retrieve_k,
         "predict_k": predict_k,
         "recall_k": recall_k,
+        "dataset_format": dataset_format,
     }
+    if hierarchy is not None and hierarchy_mode in {"boost", "metrics"}:
+        summary.update(summarize_hierarchy(results))
+        summary["hierarchy_mode"] = hierarchy_mode
+        summary["hierarchy_parent_weight"] = hierarchy_parent_weight
+        summary["hierarchy_chapter_weight"] = hierarchy_chapter_weight
     return results, summary, errors
 
 
@@ -1049,6 +1233,35 @@ def parse_args() -> argparse.Namespace:
         choices=["code_level", "protocol_level"],
         default="code_level",
         help="Score aggregation strategy: code_level (sum per ICD code) or protocol_level (rank protocols first).",
+    )
+    parser.add_argument(
+        "--icd_hierarchy_path",
+        default="",
+        help="Optional CDC/CMS ICD-10-CM code-description file for hierarchy-aware metrics/scoring.",
+    )
+    parser.add_argument(
+        "--hierarchy_mode",
+        choices=["none", "boost", "metrics"],
+        default="none",
+        help="none=no hierarchy; metrics=report hierarchy metrics only; boost=smooth code scores across ICD neighbors.",
+    )
+    parser.add_argument(
+        "--hierarchy_parent_weight",
+        type=float,
+        default=0.35,
+        help="Partial credit/boost weight for codes sharing the same ICD category.",
+    )
+    parser.add_argument(
+        "--hierarchy_chapter_weight",
+        type=float,
+        default=0.10,
+        help="Partial credit/boost weight for codes sharing the same ICD chapter.",
+    )
+    parser.add_argument(
+        "--dataset_format",
+        choices=["local_single", "mimic4_multilabel", "mimic4_primary"],
+        default="local_single",
+        help="Evaluation target semantics. MIMIC multilabel treats any assigned ICD-10 code as relevant.",
     )
 
     # LLM reranking (Advanced RAG key differentiator)
@@ -1267,6 +1480,27 @@ def main() -> None:
 
     chunk_texts, chunk_metadata = load_chunks(chunks_path, max_chunks=args.max_chunks)
     test_files = load_test_cases(test_dir, limit_test=args.limit_test)
+    hierarchy = None
+    if args.hierarchy_mode != "none":
+        if args.icd_hierarchy_path:
+            hierarchy = ICDHierarchy.from_codes_file(args.icd_hierarchy_path)
+            print(f"Loaded ICD hierarchy codes: {len(hierarchy.nodes)}")
+        else:
+            corpus_codes = {
+                normalize_icd_code(code)
+                for item in chunk_metadata
+                for code in normalize_icd_list(item.get("icd_codes"))
+            }
+            case_codes: set[str] = set()
+            for path in test_files:
+                with path.open("r", encoding="utf-8") as handle:
+                    case = json.load(handle)
+                case_codes.update(normalize_icd_targets(case.get("icd_codes")))
+                gt = normalize_icd_code(case.get("gt"))
+                if gt:
+                    case_codes.add(gt)
+            hierarchy = ICDHierarchy.from_codes(corpus_codes | case_codes)
+            print(f"Built lightweight ICD hierarchy from local codes: {len(hierarchy.nodes)}")
 
     # Load cross-encoder if requested
     ce_model = None
@@ -1305,6 +1539,11 @@ def main() -> None:
                     "limit_test": args.limit_test,
                     "max_chunks": args.max_chunks,
                     "aggregation": args.aggregation,
+                    "icd_hierarchy_path": args.icd_hierarchy_path,
+                    "hierarchy_mode": args.hierarchy_mode,
+                    "hierarchy_parent_weight": args.hierarchy_parent_weight,
+                    "hierarchy_chapter_weight": args.hierarchy_chapter_weight,
+                    "dataset_format": args.dataset_format,
                 },
                 handle,
                 ensure_ascii=False,
@@ -1338,6 +1577,11 @@ def main() -> None:
                 chunk_texts=chunk_texts if (args.rerank or ce_model or args.llm) else None,
                 store_chunks_for_rerank=args.rerank or bool(args.llm),
                 cross_encoder=ce_model,
+                hierarchy=hierarchy,
+                hierarchy_mode=args.hierarchy_mode,
+                hierarchy_parent_weight=args.hierarchy_parent_weight,
+                hierarchy_chapter_weight=args.hierarchy_chapter_weight,
+                dataset_format=args.dataset_format,
             )
 
             if args.rerank:
@@ -1443,6 +1687,9 @@ def main() -> None:
         f"recall_at_{args.recall_k}_percent",
         "mrr",
         f"ndcg_at_{args.predict_k}",
+        "hierarchical_accuracy_at_1_percent",
+        "hierarchical_mrr",
+        "avg_icd_distance_at_1",
         "latency_avg_s",
         "cases_scored",
         "cases_failed",

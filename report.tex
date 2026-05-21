@@ -605,6 +605,37 @@ We improved ICD-10 assignment from 3.17\% to \textbf{9.3\% strict Acc@1}
         may finally close the strict/lenient accuracy gap.
 \end{enumerate}
 
+\section{Planned Extension: Hierarchical and English RAG}
+\label{sec:hierarchical-extension}
+
+The next extension adds ICD hierarchy-aware scoring and an English MIMIC-IV
+evaluation path.  This should not be framed as absolute state of the art against
+dedicated supervised coding systems such as PLM-ICD, XR-LAT, or ICDXML unless
+the same benchmark split is used.  The narrower novelty claim is a practical,
+interpretable RAG system for ICD-10 disambiguation that combines Russian
+Kazakhstani protocol retrieval, ICD anchor chunks, cross-encoder reranking,
+hierarchical near-miss analysis, and English discharge-note transfer evaluation.
+
+\paragraph{ICD hierarchy.}
+ICD-10-CM codes can be represented as paths from chapter to category to leaf
+code.  Exact code matches keep full credit.  Predictions in the same category
+receive partial credit, predictions in the same chapter receive smaller partial
+credit, and unrelated branches receive no hierarchy credit.  These metrics do
+not replace strict Acc@1; they explain whether errors are clinically close or
+fully unrelated.
+
+\paragraph{English dataset.}
+MIMIC-IV-Note discharge summaries can be joined with MIMIC-IV hospital
+diagnosis tables.  ICD-10 rows are retained, and two modes are supported:
+primary-code evaluation using \code{seq\_num == 1}, and multi-label evaluation
+where any assigned ICD-10 diagnosis code is relevant.  The data remain local
+under \code{data/} because PhysioNet datasets cannot be redistributed.
+
+\paragraph{Research question.}
+The extension tests whether hierarchy-aware score smoothing improves exact
+code selection and whether hierarchy-aware metrics reveal meaningful near
+misses even when strict Acc@1 remains low.
+
 %% ─────────────────────────────────────────────────────────────────────────────
 \appendix
 

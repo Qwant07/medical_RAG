@@ -14,6 +14,8 @@ The core challenge is not only retrieving the correct protocol, but selecting th
 - multilingual embedding models such as `BAAI/bge-m3`, `intfloat/multilingual-e5-large`, and Ollama `embeddinggemma`;
 - held-out fine-tuning with `MultipleNegativesRankingLoss`;
 - cross-encoder reranking with `BAAI/bge-reranker-v2-m3`;
+- optional ICD hierarchy-aware scoring and near-miss evaluation;
+- an English MIMIC-IV-Note preparation path for transfer evaluation;
 - optional generative LLM selection for comparison.
 
 ## Repository Structure
@@ -22,6 +24,8 @@ The core challenge is not only retrieving the correct protocol, but selecting th
 .
 ├── advancedRAG/
 │   ├── preprocess.py                 # Cleans protocol text and creates retrieval chunks
+│   ├── icd_hierarchy.py              # ICD-10-CM hierarchy utilities and near-miss scoring
+│   ├── prepare_mimic4_dataset.py     # Converts MIMIC-IV-Note + diagnoses into eval JSON
 │   ├── sweep_embeddings.py           # Builds FAISS indexes, evaluates retrievers, rerankers, and LLM generation
 │   ├── finetune_sbert.py             # Fine-tunes SentenceTransformer models with a held-out split
 │   ├── colab_01_sweep_finetune.ipynb # Colab workflow for chunking, sweeps, and fine-tuning
@@ -170,6 +174,83 @@ python advancedRAG/sweep_embeddings.py \
   --rebuild
 ```
 
+## ICD Hierarchy-Aware Evaluation
+
+The evaluator can use the ICD-10-CM tree structure to identify clinically close errors. Exact Strict Acc@1 remains the primary metric, but hierarchy mode also reports partial-credit and distance metrics:
+
+- `hierarchical_accuracy_at_1_percent`: top prediction is exact, same category, or same chapter;
+- `hierarchical_mrr`: reciprocal rank weighted by hierarchical relevance;
+- `avg_icd_distance_at_1`: `0` exact, `1` same category, `2` same chapter, `3` unrelated;
+- `near_miss_same_parent_percent` and `near_miss_same_chapter_percent`.
+
+Run metrics-only mode:
+
+```bash
+python advancedRAG/sweep_embeddings.py \
+  --models hf:data/finetuned/bge-m3-medical-v2 \
+  --chunks_path data/chunks_anchored.jsonl \
+  --test_dir data/held_out_test \
+  --output_root data/model_sweep_hierarchy_metrics \
+  --retrieve_k 100 \
+  --predict_k 10 \
+  --aggregation protocol_level \
+  --hierarchy_mode metrics
+```
+
+Run hierarchy-aware score smoothing:
+
+```bash
+python advancedRAG/sweep_embeddings.py \
+  --models hf:data/finetuned/bge-m3-medical-v2 \
+  --chunks_path data/chunks_anchored.jsonl \
+  --test_dir data/held_out_test \
+  --output_root data/model_sweep_hierarchy_boost \
+  --retrieve_k 100 \
+  --predict_k 10 \
+  --aggregation protocol_level \
+  --hierarchy_mode boost \
+  --hierarchy_parent_weight 0.35 \
+  --hierarchy_chapter_weight 0.10
+```
+
+If `--icd_hierarchy_path` points to a CDC/CMS ICD-10-CM code-description file, the evaluator loads descriptions from it. Otherwise it builds a lightweight hierarchy from the codes present in the corpus and test set.
+
+## English MIMIC-IV Evaluation Path
+
+Official MIMIC-IV data cannot be redistributed. After completing PhysioNet credentialing, place the source files under `data/` and generate compatible evaluation JSON:
+
+```bash
+python advancedRAG/prepare_mimic4_dataset.py \
+  --discharge_path data/mimic-iv-note/discharge.csv.gz \
+  --diagnoses_path data/mimiciv/hosp/diagnoses_icd.csv.gz \
+  --descriptions_path data/mimiciv/hosp/d_icd_diagnoses.csv.gz \
+  --output_dir data/mimic4_eval_primary \
+  --mode primary \
+  --limit 50
+```
+
+For multi-label evaluation:
+
+```bash
+python advancedRAG/prepare_mimic4_dataset.py \
+  --discharge_path data/mimic-iv-note/discharge.csv.gz \
+  --diagnoses_path data/mimiciv/hosp/diagnoses_icd.csv.gz \
+  --descriptions_path data/mimiciv/hosp/d_icd_diagnoses.csv.gz \
+  --output_dir data/mimic4_eval_multilabel \
+  --mode multilabel
+```
+
+Then evaluate with:
+
+```bash
+python advancedRAG/sweep_embeddings.py \
+  --models hf:BAAI/bge-m3 \
+  --chunks_path data/chunks_anchored.jsonl \
+  --test_dir data/mimic4_eval_primary \
+  --dataset_format mimic4_primary \
+  --hierarchy_mode metrics
+```
+
 ## Metrics
 
 The evaluation script reports:
@@ -181,6 +262,19 @@ The evaluation script reports:
 - `ndcg_at_k`: NDCG with the ground-truth code as the relevant item.
 
 Strict Acc@1 is the primary metric because it matches exact ICD-10 code assignment.
+
+For MIMIC-IV multi-label mode, any assigned ICD-10 diagnosis code is treated as relevant for top-1 and rank metrics. For primary mode, only the `seq_num == 1` ICD-10 diagnosis is treated as the exact target.
+
+## Novelty and SoTA Positioning
+
+This project should not claim absolute state of the art against dedicated supervised automated coding models such as PLM-ICD, XR-LAT, or ICDXML unless evaluated on the same benchmark split. The defensible novelty is narrower:
+
+- hierarchy-aware, multilingual RAG for ICD-10 code disambiguation;
+- Russian/Kazakhstani clinical protocol retrieval combined with English MIMIC-IV transfer evaluation;
+- ICD anchor chunks plus code-aware and hierarchy-aware reranking;
+- interpretable near-miss analysis showing whether wrong predictions stay within the same ICD family.
+
+Useful references: [MIMIC-IV-Note](https://physionet.org/content/mimic-iv-note/), [MIMIC-IV](https://physionet.org/content/mimiciv/), [MIMIC-IV-ICD](https://arxiv.org/abs/2304.13998), [ICDXML](https://www.nature.com/articles/s41598-024-69214-9), and [CDC ICD-10-CM files](https://www.cdc.gov/nchs/icd/icd-10-cm/files.html).
 
 ## Reported Results
 
@@ -201,6 +295,7 @@ The strongest result came from fine-tuned BGE-M3 plus `BAAI/bge-reranker-v2-m3`.
 - Code disambiguation is the main bottleneck: protocols are often retrieved, but the exact ICD-10 sub-code is hard to select.
 - Section-aware chunking and ICD anchor chunks help make dense retrieval more code-specific.
 - Cross-encoder reranking is the largest single improvement over dense retrieval alone.
+- Hierarchy-aware metrics separate clinically close misses from unrelated errors.
 - Fine-tuning must be evaluated on a held-out split; earlier leakage-prone setups can substantially overstate performance.
 - A small/medium generative LLM with limited retrieved context can underperform a discriminative cross-encoder for this task.
 
