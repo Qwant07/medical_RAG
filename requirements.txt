@@ -1,0 +1,10 @@
+faiss-cpu
+numpy
+requests
+tqdm
+sentence-transformers
+transformers
+torch
+accelerate
+pandas
+bitsandbytes

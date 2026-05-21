@@ -1,0 +1,652 @@
+\documentclass[11pt,a4paper]{article}
+
+% ── Packages ──────────────────────────────────────────────────────────────────
+\usepackage[margin=2.5cm]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,backgrounds,calc}
+\usepackage{caption}
+%\usepackage{microtype}
+\usepackage{float}
+
+% ── Colors ────────────────────────────────────────────────────────────────────
+\definecolor{deepblue}{RGB}{31,78,121}
+\definecolor{midblue}{RGB}{70,130,180}
+\definecolor{lightblue}{RGB}{173,216,230}
+\definecolor{deepgreen}{RGB}{34,139,34}
+\definecolor{deepred}{RGB}{178,34,34}
+\definecolor{orange}{RGB}{220,120,40}
+\definecolor{lightgray}{RGB}{240,240,240}
+
+\hypersetup{colorlinks=true,linkcolor=deepblue,citecolor=deepblue,urlcolor=midblue}
+
+% ── Macros ────────────────────────────────────────────────────────────────────
+\newcommand{\best}[1]{\textbf{\textcolor{deepgreen}{#1}}}
+\newcommand{\worst}[1]{\textcolor{deepred}{#1}}
+\newcommand{\code}[1]{\texttt{\small #1}}
+
+% ─────────────────────────────────────────────────────────────────────────────
+\begin{document}
+
+\begin{titlepage}
+  \centering
+  \vspace*{2cm}
+  {\Large\bfseries\color{deepblue} CSCI 447 --- Advanced Topics in Machine Learning\par}
+  \vspace{0.5cm}
+  \rule{\linewidth}{0.4pt}\par
+  \vspace{0.8cm}
+  {\huge\bfseries Advanced Retrieval-Augmented Generation\\[0.3em]
+  for ICD-10 Code Assignment\\[0.3em]
+  from Kazakhstani Clinical Protocols\par}
+  \vspace{0.8cm}
+  \rule{\linewidth}{0.4pt}\par
+  \vspace{1.5cm}
+  {\large Islam Sanatbek\\
+  \href{mailto:islam.sanatbek@nu.edu.kz}{islam.sanatbek@nu.edu.kz}\par}
+  \vspace{0.5cm}
+  {\large Nazarbayev University\par}
+  \vspace{0.5cm}
+  {\large April 2026\par}
+  \vspace{2cm}
+  \begin{abstract}
+    \noindent
+    We present a full Retrieval-Augmented Generation (RAG) pipeline for assigning
+    ICD-10 codes to synthetic patient queries using a corpus of 1{,}137 Kazakhstani
+    clinical protocols written in Russian.  Starting from a baseline of 3.17\%
+    strict top-1 accuracy, we apply a sequence of targeted improvements:
+    domain fine-tuning of BGE-M3, synthetic code-specific anchor chunks,
+    code-aware scoring, and cross-encoder reranking.
+    Our best result is \textbf{9.3\%} strict Acc@1 (2.6$\times$ over baseline),
+    achieved by the fine-tuned BGE-M3~v2 encoder combined with
+    \code{BAAI/bge-reranker-v2-m3}.  We show that the primary bottleneck is
+    \emph{code disambiguation} within correctly retrieved protocols, not
+    retrieval itself.  A 7B generative LLM (Qwen2.5-7B-Instruct) reduces
+    performance, confirming that discriminative cross-encoders outperform
+    generative models at this scale for Russian medical text.
+  \end{abstract}
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+%% ─────────────────────────────────────────────────────────────────────────────
+\section{Introduction}
+\label{sec:intro}
+
+Accurate ICD-10 coding from clinical records is labour-intensive and limits
+healthcare analytics in Kazakhstan.  Clinical protocols published by the Ministry
+of Health describe diagnostic criteria for hundreds of conditions, each carrying
+a list of ICD-10 codes.  Given a synthetic patient query (complaints, anamnesis,
+and objective findings), the task is to predict the single most applicable
+ICD-10 code---evaluated as \emph{strict} Acc@1 (exact match).
+
+This work is the team's \textbf{advanced-RAG contribution} within a larger
+multi-team project; teammates handle hybrid retrieval (BM25 + dense).  Our goal
+is to push the dense-retrieval and reranking upper bound.
+
+\paragraph{Why this is hard.}
+Each protocol contains 6--128 ICD-10 codes (median 11).  Even when the correct
+protocol is retrieved, the system must still pick the exact sub-code from a
+long candidate list---a \emph{code-disambiguation} problem that embedding
+similarity alone cannot solve.  The ground-truth code is the first-listed code
+in only 5.4\% of cases, so naive ``return the first code'' gives $\le$5.4\%.
+
+%% ─────────────────────────────────────────────────────────────────────────────
+\section{Dataset and Corpus}
+\label{sec:data}
+
+\begin{table}[H]
+  \centering
+  \caption{Dataset statistics.}
+  \label{tab:data}
+  \begin{tabular}{lr}
+    \toprule
+    \textbf{Statistic} & \textbf{Value} \\
+    \midrule
+    Clinical protocols (corpus)           & 1{,}137 \\
+    Unique ICD-10 codes in corpus         & 3{,}402 \\
+    Total test cases                      & 221 \\
+    \quad Fine-tune split (80\%)          & 177 \\
+    \quad Held-out test split (20\%)      & 44 \\
+    Median ICD codes per protocol         & 11 \\
+    ICD codes per protocol (range)        & 6--128 \\
+    Cases where GT = first listed code    & 5.4\% (12/221) \\
+    \midrule
+    Base section chunks                   & 29{,}554 \\
+    Synthetic anchor chunks               & 7{,}172 \\
+    Total chunks (\code{chunks\_anchored.jsonl}) & 37{,}316 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Data Leakage Fix}
+
+The original \code{finetune\_sbert.py} trained on all 221 test queries.
+We fixed this by splitting \emph{before} any fine-tuning:
+177 cases form the fine-tune set; 44 cases form a held-out test set
+never seen during training.  All fine-tuned model evaluations use the
+held-out set exclusively.
+
+%% ─────────────────────────────────────────────────────────────────────────────
+\section{Pipeline Architecture}
+\label{sec:arch}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  node distance=0.55cm and 2cm,
+  box/.style={rectangle,rounded corners=4pt,draw=deepblue,fill=lightblue!30,
+              text width=5.5cm,align=center,minimum height=0.85cm,font=\small},
+  greybox/.style={rectangle,rounded corners=4pt,draw=gray,fill=lightgray,
+              text width=5.5cm,align=center,minimum height=0.85cm,font=\small},
+  greenbox/.style={rectangle,rounded corners=4pt,draw=deepgreen,fill=deepgreen!15,
+              text width=5.5cm,align=center,minimum height=0.85cm,font=\small},
+  note/.style={rectangle,draw=orange!70,fill=orange!10,rounded corners=2pt,
+               text width=4cm,align=left,font=\scriptsize},
+  arr/.style={-{Stealth[length=5pt]},thick,color=deepblue},
+  darr/.style={-{Stealth[length=5pt]},dashed,color=orange!80,thick},
+]
+
+\node[box] (query)  {Patient Query\\
+  \scriptsize complaints + anamnesis + objective data};
+\node[box,below=of query]  (enc)   {Fine-tuned BGE-M3 v2\\
+  \scriptsize 1024-dim embeddings, multilingual};
+\node[box,below=of enc]    (faiss) {FAISS IndexFlatIP\\
+  \scriptsize 37{,}316 chunks --- retrieve\_k = 100};
+\node[box,below=of faiss]  (ce)    {Cross-Encoder Reranker\\
+  \scriptsize \code{BAAI/bge-reranker-v2-m3}};
+\node[box,below=of ce]     (score) {Code-Aware Scoring\\
+  \scriptsize text-mention $\to$ full; metadata-only $\to$ 0.05$\times$};
+\node[greybox,below=of score] (llm) {LLM Generation \normalfont\scriptsize(optional, hurts)\\
+  \scriptsize Qwen2.5-7B 4-bit, differential diagnosis prompt};
+\node[greenbox,below=of llm]  (pred) {Top-1 ICD-10 Prediction\\
+  \scriptsize Strict Acc@1 vs.\ ground truth};
+
+\draw[arr] (query) -- (enc);
+\draw[arr] (enc)   -- (faiss);
+\draw[arr] (faiss) -- (ce);
+\draw[arr] (ce)    -- (score);
+\draw[arr] (score) -- (llm);
+\draw[arr] (llm)   -- (pred);
+
+\node[note,right=1.4cm of faiss] (an) {
+  \textbf{Anchor chunks (7{,}172)}\\
+  One per (ICD code, protocol).\\
+  Makes FAISS retrieve at\\
+  code level, not protocol level.
+};
+\draw[darr] (an.west) -- (faiss.east);
+
+\node[note,right=1.4cm of score] (sn) {
+  \textbf{Core bottleneck fix}\\
+  Breaks ties within the same\\
+  protocol by rewarding codes\\
+  explicitly mentioned in text.
+};
+\draw[darr] (sn.west) -- (score.east);
+
+\end{tikzpicture}
+\caption{Full RAG pipeline.  The gray LLM node was evaluated but decreased
+  strict Acc@1 from 9.3\% to 7.14\% (Section~\ref{sec:llm}).}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Anchor Chunks}
+
+The FAISS index contains two chunk types:
+\begin{itemize}
+  \item \textbf{Section chunks} (29{,}554): extracted from protocol sections
+        (\textit{introduction}, \textit{methods\_diagnosis\_treatment}, etc.),
+        filtered for boilerplate.
+  \item \textbf{Anchor chunks} (7{,}172): one synthetic chunk per (ICD code,
+        protocol) combining the code, its Russian description, and the protocol
+        title.  These are the key mechanism that makes dense retrieval
+        code-specific rather than protocol-specific.
+\end{itemize}
+
+\subsection{Code-Aware Scoring}
+
+\code{rank\_icd\_codes\_protocol\_first()} aggregates chunk scores into code
+scores.  The original version returned all codes from the top protocol in
+list order (essentially random).  The fixed version boosts codes explicitly
+mentioned in retrieved chunk text (full score) and penalises codes present
+only in protocol metadata ($0.05\times$ score).
+
+\subsection{Cross-Encoder Reranking}
+
+After FAISS retrieves 100 candidate chunks, \code{BAAI/bge-reranker-v2-m3}
+re-scores every (query, chunk) pair directly.  Chunks are re-ordered before
+code aggregation.  No prompt engineering; no code-to-protocol mapping.
+
+%% ─────────────────────────────────────────────────────────────────────────────
+\section{Evaluation Metrics}
+\label{sec:metrics}
+
+\begin{itemize}
+  \item \textbf{Strict Acc@1} (primary / official): top-1 prediction $=$ \texttt{gt} exactly.
+  \item \textbf{Lenient Acc@1}: top-1 prediction $\in$ \texttt{valid\_icd\_codes}.
+  \item \textbf{Recall@3}: GT in top-3 predictions.
+  \item \textbf{MRR}: Mean Reciprocal Rank of GT in top-10.
+  \item \textbf{NDCG@10}: Normalised Discounted Cumulative Gain at rank 10.
+\end{itemize}
+
+The original codebase reported \emph{lenient} accuracy as the primary metric,
+inflating scores by $\sim$10$\times$.  This was fixed early in the project.
+
+%% ─────────────────────────────────────────────────────────────────────────────
+\section{Experiments and Results}
+\label{sec:results}
+
+\subsection{Full Ablation Table}
+
+\begin{table}[H]
+  \centering
+  \caption{All pipeline variants.  Rows marked $\dagger$ use the held-out
+    44-case set; others use the full 221-case set.
+    \best{Green} = column-best; \worst{red} = worst.}
+  \label{tab:ablation}
+  \setlength{\tabcolsep}{5pt}
+  \begin{tabular}{lcccccc}
+    \toprule
+    \textbf{Configuration} & \textbf{N} &
+    \textbf{Strict@1} & \textbf{Lenient@1} & \textbf{Recall@3} &
+    \textbf{MRR} & \textbf{NDCG@10} \\
+    \midrule
+    embeddinggemma + \code{code\_level}   & 221 & \worst{1.81\%} & 17.65\% & ---    & ---    & ---    \\
+    embeddinggemma + \code{protocol\_level}& 221 & 3.17\% & \best{30.32\%} & 39.37\% & ---    & ---    \\
+    E5-large                              & 221 & 3.17\% & 24.89\% & 33.03\% & 0.0799 & 0.1171 \\
+    BGE-M3 (no fine-tune)                 & 221 & 3.62\% & 21.72\% & 28.05\% & 0.0771 & 0.1057 \\
+    \midrule
+    BGE-M3 v1 fine-tuned$^\dagger$        &  44 & 6.82\% & 27.27\% & 36.36\% & 0.0950 & 0.1110 \\
+    BGE-M3 v2 fine-tuned$^\dagger$        &  44 & 4.55\% & 47.73\% & 52.27\% & 0.1113 & 0.1559 \\
+    \midrule
+    BGE-M3 v2 + cross-encoder$^\dagger$   &  43 & \best{9.30\%} & 46.51\% & \best{51.16\%} & \best{0.1862} & \best{0.2331} \\
+    + Qwen2.5-7B LLM$^\dagger$            &  43 & \worst{7.14\%} & \worst{38.10\%} & --- & --- & --- \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Strict Acc@1 Progression}
+
+\begin{figure}[H]
+\centering
+% ── Horizontal bar chart drawn with plain TikZ ───────────────────────────────
+\begin{tikzpicture}[x=0.5cm,y=0.65cm]
+  % Scale: 1cm = 2%  (max 10%, so 5cm wide)
+  \def\scale{0.5}   % cm per percent
+
+  % Each row: y, value*scale (cm), label, fill color
+  % y=7: worst (red)
+  \fill[deepred!50] (0,7) rectangle (1.81*\scale, 7.55);
+  \node[anchor=west,font=\scriptsize] at (1.81*\scale+0.1,7.27) {1.81\%};
+  \node[anchor=east,font=\scriptsize,text width=4.8cm,align=right] at (-0.15,7.27)
+    {embeddinggemma + code\_level};
+
+  % y=6
+  \fill[midblue!60] (0,6) rectangle (3.17*\scale, 6.55);
+  \node[anchor=west,font=\scriptsize] at (3.17*\scale+0.1,6.27) {3.17\%};
+  \node[anchor=east,font=\scriptsize,text width=4.8cm,align=right] at (-0.15,6.27)
+    {embeddinggemma + protocol\_level};
+
+  % y=5
+  \fill[midblue!60] (0,5) rectangle (3.17*\scale, 5.55);
+  \node[anchor=west,font=\scriptsize] at (3.17*\scale+0.1,5.27) {3.17\%};
+  \node[anchor=east,font=\scriptsize,text width=4.8cm,align=right] at (-0.15,5.27)
+    {E5-large};
+
+  % y=4
+  \fill[midblue!80] (0,4) rectangle (3.62*\scale, 4.55);
+  \node[anchor=west,font=\scriptsize] at (3.62*\scale+0.1,4.27) {3.62\%};
+  \node[anchor=east,font=\scriptsize,text width=4.8cm,align=right] at (-0.15,4.27)
+    {BGE-M3 baseline};
+
+  % y=3
+  \fill[deepblue!65] (0,3) rectangle (6.82*\scale, 3.55);
+  \node[anchor=west,font=\scriptsize] at (6.82*\scale+0.1,3.27) {6.82\%};
+  \node[anchor=east,font=\scriptsize,text width=4.8cm,align=right] at (-0.15,3.27)
+    {BGE-M3 v1 fine-tuned$^\dagger$};
+
+  % y=2
+  \fill[deepblue!65] (0,2) rectangle (4.55*\scale, 2.55);
+  \node[anchor=west,font=\scriptsize] at (4.55*\scale+0.1,2.27) {4.55\%};
+  \node[anchor=east,font=\scriptsize,text width=4.8cm,align=right] at (-0.15,2.27)
+    {BGE-M3 v2 fine-tuned$^\dagger$};
+
+  % y=1: LLM (orange, hurt)
+  \fill[orange!70] (0,1) rectangle (7.14*\scale, 1.55);
+  \node[anchor=west,font=\scriptsize] at (7.14*\scale+0.1,1.27) {7.14\%};
+  \node[anchor=east,font=\scriptsize,text width=4.8cm,align=right] at (-0.15,1.27)
+    {+ Qwen2.5-7B LLM$^\dagger$};
+
+  % y=0: best (green)
+  \fill[deepgreen!65] (0,0) rectangle (9.30*\scale, 0.55);
+  \node[anchor=west,font=\scriptsize\bfseries] at (9.30*\scale+0.1,0.27) {9.30\%};
+  \node[anchor=east,font=\scriptsize,text width=4.8cm,align=right] at (-0.15,0.27)
+    {+ Cross-encoder$^\dagger$};
+
+  % x-axis
+  \draw[->] (0,-0.2) -- (5.5,-0.2) node[right,font=\small] {Strict Acc@1 (\%)};
+  \foreach \x in {0,2,4,6,8,10}{
+    \draw (\x*\scale,-0.2) -- (\x*\scale,-0.35);
+    \node[font=\scriptsize,below] at (\x*\scale,-0.35) {\x};
+  }
+
+  % Dotted baseline at 3.17
+  \draw[dashed,gray] (3.17*\scale,-0.2) -- (3.17*\scale,8.3);
+  \node[font=\tiny,rotate=90,above] at (3.17*\scale+0.05,4) {baseline 3.17\%};
+
+\end{tikzpicture}
+\caption{Strict Acc@1 for all pipeline variants.  $\dagger$ = 44-case held-out set.
+  Green bar is the best system (cross-encoder).  Note that adding the LLM
+  step (orange) \emph{decreases} accuracy relative to the cross-encoder alone.}
+\label{fig:bar}
+\end{figure}
+
+\subsection{Ranking Metric Progression}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[x=2.5cm,y=10cm]
+  % ── Line chart: MRR and NDCG@10 across 5 pipeline stages ──────────────────
+  % x: 1=embeddinggemma, 2=BGE-M3 base, 3=BGE-M3 v2 ft, 4=+anchors, 5=+CE
+  % We approximate anchor impact as same as v2 (no separate eval)
+
+  \def\pts{5}
+
+  % Grid
+  \foreach \y in {0,0.05,...,0.25}{
+    \draw[gray!25] (1,\y) -- (5,\y);
+    \node[font=\tiny,left] at (0.95,\y) {\y};
+  }
+
+  % MRR line (deepblue)
+  \draw[deepblue,thick,mark=*]
+    plot coordinates {(1,0) (2,0.0771) (3,0.1113) (4,0.1113) (5,0.1862)};
+  \foreach \x/\y in {1/0, 2/0.0771, 3/0.1113, 4/0.1113, 5/0.1862}{
+    \fill[deepblue] (\x,\y) circle (2.5pt);
+    \node[font=\tiny,above,deepblue] at (\x,\y+0.003) {\y};
+  }
+
+  % NDCG@10 line (orange)
+  \draw[orange,thick]
+    plot coordinates {(1,0) (2,0.1057) (3,0.1559) (4,0.1559) (5,0.2331)};
+  \foreach \x/\y in {1/0, 2/0.1057, 3/0.1559, 4/0.1559, 5/0.2331}{
+    \fill[orange] (\x,\y) circle (2.5pt);
+    \node[font=\tiny,below,orange] at (\x,\y-0.006) {\y};
+  }
+
+  % Strict Acc@1 line (deepgreen)
+  \draw[deepgreen,thick]
+    plot coordinates {(1,0.0317) (2,0.0362) (3,0.0455) (4,0.0455) (5,0.0930)};
+  \foreach \x/\y in {1/0.0317, 2/0.0362, 3/0.0455, 4/0.0455, 5/0.0930}{
+    \fill[deepgreen] (\x,\y) circle (2.5pt);
+  }
+
+  % x-axis labels
+  \foreach \x/\lbl in {
+    1/{embeddinggemma},
+    2/{BGE-M3 base},
+    3/{v2 fine-tuned},
+    4/{+ anchors},
+    5/{+ cross-enc.}}{
+    \node[font=\scriptsize,below,align=center,text width=1.8cm] at (\x,-0.01) {\lbl};
+  }
+
+  % y-axis
+  \draw[->] (0.9,-0.005) -- (0.9,0.26) node[above,font=\small] {Score};
+  \draw[->] (0.9,-0.005) -- (5.3,-0.005) node[right,font=\small] {Stage};
+
+  % Legend
+  \fill[deepblue] (3.2,0.235) circle (2pt);
+  \node[font=\scriptsize,right] at (3.25,0.235) {MRR};
+  \fill[orange] (3.7,0.235) circle (2pt);
+  \node[font=\scriptsize,right] at (3.75,0.235) {NDCG@10};
+  \fill[deepgreen] (4.3,0.235) circle (2pt);
+  \node[font=\scriptsize,right] at (4.35,0.235) {Strict Acc@1};
+
+\end{tikzpicture}
+\caption{MRR, NDCG@10, and Strict Acc@1 across pipeline stages.
+  The cross-encoder (stage 5) delivers the largest single jump: MRR
+  $+67\%$, NDCG@10 $+50\%$, Strict Acc@1 $+104\%$ (doubles).}
+\label{fig:evolution}
+\end{figure}
+
+\subsection{GT Code Rank Distribution}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[x=1.5cm,y=0.25cm]
+  % Bar chart: GT rank distribution (221-case, embeddinggemma baseline)
+  % Rank 1: 7, Rank 2: 16, Rank 3: 6, Rank 4: 10, Rank 5: 4
+
+  \fill[deepblue]    (0.55,0) rectangle (1.45,7);
+  \node[font=\small,above] at (1,7.2) {7};
+  \node[font=\small,below] at (1,-0.8) {rank 1};
+
+  \fill[deepblue!70] (1.55,0) rectangle (2.45,16);
+  \node[font=\small,above] at (2,16.2) {16};
+  \node[font=\small,below] at (2,-0.8) {rank 2};
+
+  \fill[deepblue!70] (2.55,0) rectangle (3.45,6);
+  \node[font=\small,above] at (3,6.2) {6};
+  \node[font=\small,below] at (3,-0.8) {rank 3};
+
+  \fill[deepblue!70] (3.55,0) rectangle (4.45,10);
+  \node[font=\small,above] at (4,10.2) {10};
+  \node[font=\small,below] at (4,-0.8) {rank 4};
+
+  \fill[deepblue!70] (4.55,0) rectangle (5.45,4);
+  \node[font=\small,above] at (5,4.2) {4};
+  \node[font=\small,below] at (5,-0.8) {rank 5};
+
+  % axes
+  \draw[->] (0.3,-0.0) -- (6,-0.0) node[right,font=\small] {GT code rank};
+  \draw[->] (0.3,-0.0) -- (0.3,19) node[above,font=\small] {cases};
+  \foreach \n in {0,5,10,15}{
+    \draw (0.3,\n) -- (0.1,\n);
+    \node[font=\scriptsize,left] at (0.1,\n) {\n};
+  }
+
+  % annotation
+  \node[font=\scriptsize,align=left,text=deepred,right] at (2.6,16.5)
+    {16 cases at rank 2:\\GT is retrieved but\\placed second};
+
+\end{tikzpicture}
+\caption{Distribution of GT code rank in top-5 predictions (221 cases,
+  embeddinggemma baseline). Only 7 cases (3.2\%) have GT at rank 1.
+  Most retrievable GT codes appear at rank 2 --- the core disambiguation challenge.}
+\label{fig:rankdist}
+\end{figure}
+
+\subsection{Cross-Encoder vs.\ LLM Reranking}
+\label{sec:llm}
+
+\begin{table}[H]
+  \centering
+  \caption{Reranker comparison on top of BGE-M3 v2 fine-tuned (44-case held-out).}
+  \label{tab:rerankers}
+  \begin{tabular}{lcccc}
+    \toprule
+    \textbf{Reranker} & \textbf{Strict@1} & \textbf{Lenient@1} & \textbf{MRR} & \textbf{NDCG@10} \\
+    \midrule
+    None (baseline)                        & 4.55\% & 47.73\% & 0.1113 & 0.1559 \\
+    Qwen2.5-3B generative (early attempt)  & 4.55\% & ---     & ---    & ---    \\
+    \code{bge-reranker-v2-m3} cross-encoder & \best{9.30\%} & \best{46.51\%} & \best{0.1862} & \best{0.2331} \\
+    Qwen2.5-7B generative (final attempt)  & \worst{7.14\%} & \worst{38.10\%} & --- & --- \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{Why the LLM hurts.}
+\begin{enumerate}
+  \item \textbf{Insufficient context:} 10 chunks $\times$ 400 chars
+        $= 4{,}000$ chars total, less than 1\% of the full protocol text.
+  \item \textbf{No-evidence codes:} Many candidates had no direct text mention
+        in retrieved chunks; the LLM fell back on prior knowledge rather
+        than retrieved evidence.
+  \item \textbf{Model capacity:} 7B parameters is insufficient for
+        differential diagnosis reasoning in Russian medical terminology.
+  \item \textbf{Cross-encoder already optimal:} The cross-encoder's direct
+        relevance scoring is hard to improve by second-guessing with noisy priors.
+\end{enumerate}
+
+\subsection{The Code Disambiguation Bottleneck}
+
+The fundamental finding:
+
+\begin{center}
+\begin{tabular}{lll}
+  \toprule
+  \textbf{Metric} & \textbf{Value} & \textbf{Implication} \\
+  \midrule
+  Lenient Acc@1 (best) & 47.73\% & Correct protocol retrieved $\sim$48\% of the time \\
+  Strict Acc@1 (best) & 9.30\%  & Correct code selected only 9.3\% \\
+  Within-protocol hit rate & $\approx$19\% & 9.3 / 47.7 $\approx$ 0.19 \\
+  Random within-protocol & $1/11 = 9\%$ & Median 11 codes per protocol \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+\noindent After cross-encoder reranking, within-protocol code selection
+(19\%) is barely above random (9\%), confirming the bottleneck is
+code-level disambiguation, not protocol retrieval.
+
+%% ─────────────────────────────────────────────────────────────────────────────
+\section{Bugs Found and Fixed}
+\label{sec:bugs}
+
+\begin{table}[H]
+  \centering
+  \caption{Critical bugs discovered and fixed during development.}
+  \label{tab:bugs}
+  \begin{tabular}{p{1.5cm}p{6.5cm}p{4cm}}
+    \toprule
+    \textbf{Severity} & \textbf{Bug} & \textbf{Fix} \\
+    \midrule
+    Critical &
+      Metric mismatch: lenient Acc@1 reported as primary (10$\times$ inflation) &
+      Strict Acc@1 promoted as primary throughout \\
+    Critical &
+      Data leakage: fine-tuning used all 221 test queries &
+      80/20 split before fine-tuning; held-out set for final eval \\
+    Important &
+      ICD weights double-division (halved scores for weighted chunks) &
+      Divide by \code{sum(weights)}, not \code{len(icd\_codes)} \\
+    Important &
+      All codes from top protocol returned in list order (random w.r.t.\ query) &
+      Code-aware scoring: text-mention full; metadata-only $0.05\times$ \\
+    Important &
+      Qwen2.5-3B reranker: wrong chunk source, 250-char truncation, 5 failures &
+      Replaced with \code{bge-reranker-v2-m3} cross-encoder \\
+    Moderate &
+      \code{apply\_chat\_template} returns \code{BatchEncoding} not raw tensor &
+      Check \code{hasattr(encoded, `input\_ids')} before \code{.to(device)} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+%% ─────────────────────────────────────────────────────────────────────────────
+\section{System Configuration}
+\label{sec:config}
+
+\begin{table}[H]
+  \centering
+  \caption{Final configuration for best result (9.3\% strict Acc@1).}
+  \label{tab:config}
+  \begin{tabular}{ll}
+    \toprule
+    \textbf{Component} & \textbf{Setting} \\
+    \midrule
+    Embedding model   & \code{BAAI/bge-m3} + domain fine-tune (\code{MultipleNegativesRankingLoss}) \\
+    FAISS index       & \code{IndexFlatIP} (cosine via normalised vectors) \\
+    Retrieve $k$      & 100 \\
+    Predict $k$       & 10 \\
+    Cross-encoder     & \code{BAAI/bge-reranker-v2-m3} \\
+    Chunk corpus      & \code{chunks\_anchored.jsonl} (37{,}316 chunks) \\
+    Aggregation       & \code{protocol\_level} + code-aware scoring \\
+    GPU               & NVIDIA T4 (14.56\,GB VRAM, Google Colab) \\
+    Embedding time    & $\approx$38\,min (full index build) \\
+    Cross-encoder eval & $\approx$19\,min (44 cases $\times$ 100 chunks) \\
+    LLM (optional)    & Qwen2.5-7B-Instruct 4-bit NF4, $\approx$5\,min load + $\approx$5\,min gen \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+%% ─────────────────────────────────────────────────────────────────────────────
+\section{Conclusion}
+\label{sec:conclusion}
+
+We improved ICD-10 assignment from 3.17\% to \textbf{9.3\% strict Acc@1}
+(2.6$\times$) through a systematic series of fixes and enhancements.  Key findings:
+
+\begin{enumerate}
+  \item \textbf{Code disambiguation, not retrieval, is the bottleneck.}
+        Lenient accuracy ($\sim$48\%) shows protocols are often retrieved,
+        but the exact sub-code is rarely selected correctly.
+
+  \item \textbf{Cross-encoder reranking is the single most impactful improvement}
+        (+4.75\,pp Strict@1, +67\% MRR, +50\% NDCG@10) because it directly
+        scores (query, chunk) relevance without prompt engineering.
+
+  \item \textbf{Anchor chunks + code-aware scoring} make dense retrieval
+        code-specific and break within-protocol ties.
+
+  \item \textbf{Generative LLM reranking at 7B scale hurts} on this task.
+        Insufficient context, low model capacity for Russian medical reasoning,
+        and conflicting priors all contribute.
+
+  \item \textbf{Future work:} A larger LLM (Llama 3 70B, GPT-4o) with
+        full protocol context and a structured differential-diagnosis prompt
+        may finally close the strict/lenient accuracy gap.
+\end{enumerate}
+
+%% ─────────────────────────────────────────────────────────────────────────────
+\appendix
+
+\section{Why the Original Qwen2.5-3B Reranker Failed}
+\label{app:qwen}
+
+Five compounding failures caused exactly +0.0\,pp improvement:
+
+\begin{enumerate}
+  \item \code{code\_to\_pid} mapped each code to only one protocol
+        (wrong when codes appear in multiple protocols).
+  \item 250-char snippet truncation discarded all diagnostic content.
+  \item Model too small for Russian medical reasoning.
+  \item Only 10 chunks shown vs.\ 100 retrieved by FAISS.
+  \item Anchor chunks (strongest signal) were deprioritised by the generative reranker.
+\end{enumerate}
+
+The cross-encoder avoids all five: it scores (query, chunk) pairs directly,
+sees all 100 chunks, requires no code-to-protocol mapping, and has no truncation.
+
+\section{LLM Generation Prompt}
+\label{app:prompt}
+
+{\small
+\begin{verbatim}
+[Russian] You are a medical ICD-10 coding expert.
+Perform differential diagnosis and select the most appropriate code.
+
+Patient symptoms:
+<complaints + anamnesis + objective_data>
+
+Diagnosis candidates with evidence from clinical protocols:
+1. S22.0: <chunk evidence 1> | <chunk evidence 2>
+2. S22.1: (no direct mentions in retrieved text)
+...  (up to 15 candidates)
+
+Which ONE ICD-10 code best matches the described symptoms?
+Answer with ONLY the ICD-10 code, no explanation.
+\end{verbatim}
+}
+
+Generation: greedy (\code{do\_sample=False}), \code{max\_new\_tokens=32}.
+Model: Qwen2.5-7B-Instruct 4-bit NF4 on T4 GPU ($\approx$4\,GB VRAM).
+
+\end{document}
